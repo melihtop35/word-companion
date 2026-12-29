@@ -1,0 +1,152 @@
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+  <meta charset="UTF-8" />
+  <meta http-equiv="X-UA-Compatible" content="IE=Edge" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Word Editor Companion</title>
+  <script src="https://appsforoffice.microsoft.com/lib/1/hosted/office.js" type="text/javascript"></script>
+  <link rel="stylesheet" href="taskpane.css" />
+</head>
+<body>
+  <div id="app">
+    <!-- Üst Canlı Durum Çubuğu -->
+    <header class="top-bar">
+      <div class="brand-row">
+        <div class="brand">
+          <span class="brand-mark">W</span>
+          <div>
+            <h1>Editör Eşlikçisi</h1>
+            <span class="subtitle">Word Editor Companion</span>
+          </div>
+        </div>
+        <div class="status-pills">
+          <span id="llama-pill" class="pill pill-off" title="Yerel llama-server durumu">
+            <span class="dot"></span>
+            <span id="llama-label">Kapalı</span>
+          </span>
+          <span id="index-pill" class="pill pill-ok" title="Artımlı indeks durumu">
+            <span id="index-label">Güncel</span>
+          </span>
+        </div>
+      </div>
+
+      <div class="token-bar">
+        <span class="token-title">AI Studio (Bugün)</span>
+        <span id="token-stats" class="token-stats">0↑ / 0↓ · 0 çağrı</span>
+      </div>
+
+      <!-- Hızlı Şalterler -->
+      <div class="toggle-row">
+        <label class="toggle-chip">
+          <input type="checkbox" id="toggle-ctrl-s" checked />
+          <span>Ctrl+S Oto</span>
+        </label>
+        <label class="toggle-chip">
+          <input type="checkbox" id="toggle-idle" checked />
+          <span>8sn Boşta Oto</span>
+        </label>
+      </div>
+
+      <!-- Aksiyon Düğmeleri -->
+      <div class="action-row">
+        <button id="btn-check-selection" class="btn btn-secondary" title="Seçili metni veya imleç paragrafını yerel Gemma ile kontrol et">
+          Seçimi Kontrol Et
+        </button>
+        <button id="btn-deep-check" class="btn btn-primary" title="Tikli kaynaklar + canlı bölüm özetleri + FTS5 ile Google AI Studio derin çelişki kontrolü">
+          Derin Kontrol
+        </button>
+      </div>
+      <div id="deep-budget-hint" class="budget-hint">Tahmini Derin Kontrol bütçesi: ~15K token tavanı (55.000 krk)</div>
+    </header>
+
+    <!-- Sekmeler -->
+    <nav class="tabs" role="tablist">
+      <button class="tab active" data-tab="alerts" role="tab">
+        Uyarılar <span id="alert-count-badge" class="badge">0</span>
+      </button>
+      <button class="tab" data-tab="sources" role="tab">Kaynaklar</button>
+      <button class="tab" data-tab="settings" role="tab">Ayarlar</button>
+    </nav>
+
+    <!-- Bildirim Banner -->
+    <div id="toast" class="toast hidden"></div>
+
+    <!-- Sekme İçerikleri -->
+    <main class="tab-content">
+      <!-- Uyarılar Sekmesi -->
+      <section id="tab-alerts" class="panel active">
+        <div class="panel-toolbar">
+          <span id="check-meta" class="meta-text">Hazır</span>
+          <button id="btn-clear-alerts" class="btn-link">Listeyi Temizle</button>
+        </div>
+        <div id="alerts-list" class="alerts-list">
+          <div class="empty-state">
+            Henüz uyarı yok.<br />
+            <span>Kaydettiğinizde (Ctrl+S), 8 sn beklediğinizde veya butonlarla kontrol başlattığınızda öneriler burada görünür.</span>
+          </div>
+        </div>
+      </section>
+
+      <!-- Kaynaklar Sekmesi -->
+      <section id="tab-sources" class="panel">
+        <div class="section-block">
+          <div class="section-head">
+            <h2>Çalışma Dosyaları (.docx)</h2>
+            <button id="btn-reindex-all" class="btn-link">Yeniden İndeksle</button>
+          </div>
+          <div class="inline-form">
+            <input id="working-path-input" type="text" placeholder="C:\...\roman.docx" />
+            <button id="btn-add-working-path" class="btn btn-small">Ekle</button>
+            <button id="btn-browse-working" class="btn btn-small btn-secondary">Seç…</button>
+          </div>
+          <div id="working-files-list" class="source-list"></div>
+        </div>
+
+        <div class="section-block">
+          <div class="section-head">
+            <h2>Referans Kaynaklar</h2>
+            <span class="meta-text">Tikli olanlar Derin Kontrol'e girer</span>
+          </div>
+          <div class="inline-form">
+            <input id="ref-path-input" type="text" placeholder=".docx / .md / .html / .txt yolu" />
+            <button id="btn-add-ref-path" class="btn btn-small">Ekle</button>
+            <button id="btn-browse-ref" class="btn btn-small btn-secondary">Seç…</button>
+          </div>
+          <div id="ref-files-list" class="source-list"></div>
+        </div>
+      </section>
+
+      <!-- Ayarlar Sekmesi -->
+      <section id="tab-settings" class="panel">
+        <div class="section-block">
+          <h2>Google AI Studio (Mod C)</h2>
+          <p id="gemini-key-status" class="meta-text">Durum kontrol ediliyor...</p>
+          <p id="gemini-model-error" class="meta-error hidden"></p>
+          <label class="field-label" for="gemini-model-select">Gemini Modeli</label>
+          <div class="inline-form">
+            <select id="gemini-model-select"></select>
+            <button id="btn-refresh-models" class="btn btn-small btn-secondary">Modelleri Yenile</button>
+          </div>
+          <p id="deep-budget-settings-info" class="meta-text">Derin Kontrol bütçesi: 55.000 krk (~15K token tavanı · %40 referans RAG, %30 özet, %15 FTS5, %15 sahne)</p>
+        </div>
+
+        <div class="section-block">
+          <h2>Yerel llama-server (Mod A &amp; B)</h2>
+          <label class="field-label" for="llama-url-input">Sunucu Adresi</label>
+          <input id="llama-url-input" type="text" value="http://127.0.0.1:8080" />
+          <label class="field-label" for="idle-seconds-input">Boşta Kalma Süresi (sn)</label>
+          <input id="idle-seconds-input" type="number" min="2" max="120" value="8" />
+          <button id="btn-save-settings" class="btn btn-primary btn-block">Ayarları Kaydet</button>
+        </div>
+
+        <div class="section-block">
+          <h2>Yoksayılan Uyarılar</h2>
+          <button id="btn-reset-ignored" class="btn btn-secondary btn-block">Yoksayılan Kayıtlarını Sıfırla</button>
+        </div>
+      </section>
+    </main>
+  </div>
+  <script src="taskpane.js" type="text/javascript"></script>
+</body>
+</html>

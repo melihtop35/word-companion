@@ -1,0 +1,60 @@
+# Secrets and local environment variables
+.env
+.env.*
+!.env.example
+
+# Live user configuration and SQLite databases
+config.json
+config.json.tmp
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+
+# Large local LLM models and compiled binaries
+models/
+llama_bin/
+*.gguf
+*.ggml
+*.safetensors
+*.onnx
+
+# Local SSL/TLS certificates and private keys
+certs/
+*.crt
+*.key
+*.pem
+*.pfx
+*.p12
+
+# Word Add-in sideload fallback and Office lock files
+sideload/
+~$*
+
+# Python virtual environments, caches, and build outputs
+.venv/
+venv/
+env/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+dist/
+build/
+*.egg-info/
+
+# IDE, local agent runtime, logs, and OS artifacts
+.github/modernize/
+.vscode/
+.idea/
+*.log
+*.tmp
+*.bak
+.DS_Store
+Thumbs.db
+desktop.ini

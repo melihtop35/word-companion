@@ -1,0 +1,248 @@
+#!/bin/sh
+# Word Editor Companion - pre-commit guvenlik ve kalite kontrol kancasi
+# Etkinlestirmek icin: git config core.hooksPath .githooks
+
+FAILED=0
+MAX_FILE_SIZE_BYTES="${MAX_FILE_SIZE_BYTES:-10485760}"
+
+TMP_DIR="${TMPDIR:-/tmp}"
+TMP_LIST=$(mktemp "$TMP_DIR/wec-precommit-files.XXXXXX" 2>/dev/null || mktemp)
+TMP_ADDED=$(mktemp "$TMP_DIR/wec-precommit-added.XXXXXX" 2>/dev/null || mktemp)
+TMP_FILE_ADDED=$(mktemp "$TMP_DIR/wec-precommit-file-added.XXXXXX" 2>/dev/null || mktemp)
+TMP_CONFLICT=$(mktemp "$TMP_DIR/wec-precommit-conflict.XXXXXX" 2>/dev/null || mktemp)
+
+cleanup() {
+    rm -f "$TMP_LIST" "$TMP_ADDED" "$TMP_FILE_ADDED" "$TMP_CONFLICT"
+}
+trap cleanup EXIT INT TERM
+
+# Stage edilmis (eklenen, kopyalanan, degistirilen, yeniden adlandirilan) dosyalar
+git -c core.quotepath=false diff --cached --name-only --diff-filter=ACMR > "$TMP_LIST"
+
+if [ ! -s "$TMP_LIST" ]; then
+    exit 0
+fi
+
+# 1. Yasakli / hassas / calisma zamani dosya yolu kontrolu
+while IFS= read -r file; do
+    [ -z "$file" ] && continue
+    base=$(basename "$file")
+    blocked_reason=""
+
+    case "$base" in
+        .env.example|.env.template|.env.sample|config.example.json)
+            ;;
+        .env|.env.*)
+            blocked_reason="gizli ortam dosyasi (.env)"
+            ;;
+        config.json)
+            blocked_reason="canli kullanici ayar dosyasi (config.json)"
+            ;;
+        ~\$*)
+            blocked_reason="Office gecici kilit dosyasi"
+            ;;
+        *.db|*.db-shm|*.db-wal|*.sqlite|*.sqlite3|*.sqlite*)
+            blocked_reason="veritabani dosyasi"
+            ;;
+        *.gguf|*.ggml|*.safetensors|*.onnx)
+            blocked_reason="buyuk model dosyasi"
+            ;;
+        *.exe|*.dll|*.so|*.dylib)
+            blocked_reason="derlenmis ikili dosya"
+            ;;
+        *.key|*.pem|*.pfx|*.p12|*.crt)
+            blocked_reason="sertifika veya ozel anahtar dosyasi"
+            ;;
+    esac
+
+    if [ -z "$blocked_reason" ]; then
+        case "$file" in
+            llama_bin/*|models/*|.venv/*|venv/*|sideload/*|.github/modernize/*)
+                blocked_reason="yerel calisma zamani / dislanan dizin"
+                ;;
+        esac
+    fi
+
+    if [ -n "$blocked_reason" ]; then
+        echo "[pre-commit][HATA] Yasakli dosya stage edilmis ($blocked_reason): $file" >&2
+        FAILED=1
+    fi
+
+    # 2. Buyuk dosya boyutu kontrolu (varsayilan 10 MB)
+    if [ "${SKIP_LARGE_FILE_CHECK:-0}" != "1" ]; then
+        blob_size=$(git cat-file -s ":$file" 2>/dev/null || echo "")
+        if [ -n "$blob_size" ] && [ "$blob_size" -gt "$MAX_FILE_SIZE_BYTES" ] 2>/dev/null; then
+            echo "[pre-commit][HATA] Dosya boyutu siniri asildi (${blob_size} bayt > ${MAX_FILE_SIZE_BYTES} bayt): $file" >&2
+            echo "  Gerekirse gecici olarak SKIP_LARGE_FILE_CHECK=1 kullanabilirsiniz." >&2
+            FAILED=1
+        fi
+    fi
+done < "$TMP_LIST"
+
+# 3. Eklenen satirlarda gizli anahtar / kimlik bilgisi taramasi
+is_secret_scan_excluded() {
+    case "$1" in
+        .env.example|config.example.json|.githooks/*)
+            return 0
+            ;;
+        *)
+            return 1
+            ;;
+    esac
+}
+
+matches_regex() {
+    grep -Eq -e "$1" "$2"
+}
+
+matches_secret_assignment() {
+    target_file="$1"
+
+    # Tirnakli sabit deger atamalari (kod, JSON, YAML, TOML, env)
+    if grep -Eo '["'\'']?[A-Za-z0-9_-]*(API_KEY|SECRET_KEY|ACCESS_TOKEN|AUTH_TOKEN|PRIVATE_KEY|api_key|secret_key|access_token|auth_token|private_key)["'\'']?[[:space:]]*[:=][[:space:]]*["'\''][A-Za-z0-9_+-][A-Za-z0-9_+/-]{15,}={0,2}["'\'']' "$target_file" \
+        | sed -E 's/^[^:=]*[:=][[:space:]]*//; s/[[:space:]]*#.*$//' \
+        | grep -Eq '[0-9]'; then
+        return 0
+    fi
+
+    # Tirnaksiz env/shell/batch sabit deger atamalari
+    if grep -Eo '^\+[[:space:]]*(export[[:space:]]+|set[[:space:]]+|SET[[:space:]]+)?[A-Za-z0-9_]*(API_KEY|SECRET_KEY|ACCESS_TOKEN|AUTH_TOKEN|PRIVATE_KEY)=[A-Za-z0-9_+-][A-Za-z0-9_+/-]{15,}={0,2}[[:space:]]*(#.*)?$' "$target_file" \
+        | sed -E 's/^[^:=]*[:=][[:space:]]*//; s/[[:space:]]*#.*$//' \
+        | grep -Eq '[0-9]'; then
+        return 0
+    fi
+
+    return 1
+}
+
+list_matching_files() {
+    matcher="$1"
+    arg="$2"
+    skip_mode="${3:-secret}"
+    matched=""
+
+    while IFS= read -r file; do
+        [ -z "$file" ] && continue
+        if [ "$skip_mode" = "secret" ]; then
+            is_secret_scan_excluded "$file" && continue
+        else
+            case "$file" in
+                .githooks/*) continue ;;
+            esac
+        fi
+
+        git -c core.quotepath=false diff --cached --diff-filter=ACM -U0 -- "$file" \
+            | grep -E '^\+([^+]|$)' | tr -d '\r' > "$TMP_FILE_ADDED" || true
+
+        if [ -s "$TMP_FILE_ADDED" ]; then
+            if [ -n "$arg" ]; then
+                if "$matcher" "$arg" "$TMP_FILE_ADDED"; then
+                    matched="${matched:+$matched, }$file"
+                fi
+            else
+                if "$matcher" "$TMP_FILE_ADDED"; then
+                    matched="${matched:+$matched, }$file"
+                fi
+            fi
+        fi
+    done < "$TMP_LIST"
+
+    printf '%s' "$matched"
+}
+
+report_secret() {
+    label="$1"
+    hit_files="$2"
+    echo "[pre-commit][HATA] Eklenen satirlarda olasi gizli bilgi tespit edildi: $label" >&2
+    if [ -n "$hit_files" ]; then
+        echo "  Etkilenen dosyalar: $hit_files" >&2
+    fi
+    echo "  (Guvenlik nedeniyle eslesen satir icerigi yazdirilmadi.)" >&2
+    FAILED=1
+}
+
+git -c core.quotepath=false diff --cached --diff-filter=ACM -U0 -- . \
+    ':(exclude).env.example' \
+    ':(exclude)config.example.json' \
+    ':(exclude).githooks/*' \
+    | grep -E '^\+([^+]|$)' | tr -d '\r' > "$TMP_ADDED" || true
+
+if [ -s "$TMP_ADDED" ]; then
+    check_secret() {
+        label="$1"
+        pattern="$2"
+        if matches_regex "$pattern" "$TMP_ADDED"; then
+            hit_files=$(list_matching_files matches_regex "$pattern" secret)
+            report_secret "$label" "$hit_files"
+        fi
+    }
+
+    check_secret "Google API anahtari (AIza...)" 'AIza[0-9A-Za-z_-]{35}'
+    check_secret "GitHub erisim anahtari" '(gh[pousr]_[A-Za-z0-9]{36}|github_pat_[A-Za-z0-9_]{22,})'
+    check_secret "OpenAI/Anthropic tarzi API anahtari" 'sk-(proj-|ant-)?[A-Za-z0-9_-]{24,}'
+    check_secret "AWS erisim anahtari" 'AKIA[0-9A-Z]{16}'
+    check_secret "Ozel anahtar blogu (PRIVATE KEY)" '-----BEGIN (RSA |EC |DSA |OPENSSH |PGP )?PRIVATE KEY-----'
+
+    if matches_secret_assignment "$TMP_ADDED"; then
+        hit_files=$(list_matching_files matches_secret_assignment "" secret)
+        report_secret "Sabit API anahtari / gizli token atamasi" "$hit_files"
+    fi
+fi
+
+# 4. Cozulmemis merge conflict isareti kontrolu
+CONFLICT_PATTERN='^\+(<<<<<<< |=======$|>>>>>>> )'
+git -c core.quotepath=false diff --cached --diff-filter=ACM -U0 -- . \
+    ':(exclude).githooks/*' \
+    | grep -E '^\+([^+]|$)' | tr -d '\r' | grep -E "$CONFLICT_PATTERN" > "$TMP_CONFLICT" || true
+
+if [ -s "$TMP_CONFLICT" ]; then
+    conflict_files=$(list_matching_files matches_regex "$CONFLICT_PATTERN" conflict)
+    echo "[pre-commit][HATA] Eklenen satirlarda cozulmemis birlestirme cakismasi (merge conflict) isareti bulundu." >&2
+    if [ -n "$conflict_files" ]; then
+        echo "  Etkilenen dosyalar: $conflict_files" >&2
+    fi
+    FAILED=1
+fi
+
+# 5. Stage edilmis Python dosyalarinda sozdizimi kontrolu
+HAS_PY=0
+while IFS= read -r file; do
+    case "$file" in
+        *.py)
+            HAS_PY=1
+            break
+            ;;
+    esac
+done < "$TMP_LIST"
+
+if [ "$HAS_PY" -eq 1 ]; then
+    PY_BIN=""
+    for cand in ".venv/Scripts/python.exe" ".venv/bin/python" "python3" "python" "py"; do
+        if "$cand" -c "import sys" >/dev/null 2>&1; then
+            PY_BIN="$cand"
+            break
+        fi
+    done
+
+    if [ -n "$PY_BIN" ]; then
+        while IFS= read -r file; do
+            case "$file" in
+                *.py)
+                    if ! git show ":$file" | "$PY_BIN" -c "import sys; compile(sys.stdin.buffer.read(), sys.argv[1], 'exec')" "$file" >/dev/null 2>&1; then
+                        echo "[pre-commit][HATA] Python sozdizimi hatasi: $file" >&2
+                        FAILED=1
+                    fi
+                    ;;
+            esac
+        done < "$TMP_LIST"
+    else
+        echo "[pre-commit][BILGI] Calisan bir Python yorumlayicisi bulunamadi; sozdizimi kontrolu atlandi." >&2
+    fi
+fi
+
+if [ "$FAILED" -ne 0 ]; then
+    echo "[pre-commit] Commit durduruldu. Lutfen yukaridaki sorunlari giderip yeniden deneyin." >&2
+    exit 1
+fi
+
+exit 0

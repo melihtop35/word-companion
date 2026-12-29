@@ -1,0 +1,13 @@
+{
+  "working_files": [],
+  "active_file": null,
+  "reference_sources": [],
+  "settings": {
+    "auto_ctrl_s": true,
+    "auto_idle_8s": true,
+    "idle_seconds": 8,
+    "gemini_model": "gemini-4-neon",
+    "llama_url": "http://127.0.0.1:8080",
+    "deep_check_max_context_chars": 55000
+  }
+}
