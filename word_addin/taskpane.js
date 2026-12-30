@@ -403,6 +403,21 @@
   }
 
   // --- Mod B: Hızlı Kontrol & 8sn Boşta Kalma ---
+  const CHAPTER_HEADING_JS_RE =
+    /^\s*(?:(?:ACT|BÖLÜM|BOLUM|PERDE|KISIM|SAHNE|CHAPTER|EPISODE|PROLOG|EPİLOG|EPILOG|AÇILIŞ|ACILIS)\b|(?:[IVXLCDM]{1,6})\s*[\.\-—:]\s*\S+)/i;
+
+  function detectChapterTitle(lines) {
+    if (!Array.isArray(lines)) return "";
+    for (let i = lines.length - 1; i >= 0; i--) {
+      const t = String(lines[i] || "").trim();
+      if (!t || t.length > 140) continue;
+      if (CHAPTER_HEADING_JS_RE.test(t) && t.split(/\s+/).length <= 14 && !/[.!?…]$/.test(t)) {
+        return t;
+      }
+    }
+    return "";
+  }
+
   async function runQuickCheck({ force = false, quiet = false } = {}) {
     if (!isOfficeHost) {
       if (!quiet) showToast("Word dışında çalışıyorsunuz; seçimi Word üzerinden okuyabilirim.", "info");
@@ -425,12 +440,14 @@
         return;
       }
 
+      const detectedChapter = detectChapterTitle([...(ctx.contextBefore || []), ctx.targetText]);
       const res = await apiFetch("/api/check/quick", {
         method: "POST",
         body: JSON.stringify({
           target_text: ctx.targetText,
           context_before: ctx.contextBefore,
           context_after: ctx.contextAfter,
+          chapter_title: detectedChapter,
           force,
         }),
       });
@@ -524,13 +541,14 @@
       }
       const sceneParts = [...ctx.contextBefore, ctx.targetText, ...ctx.contextAfter];
       const sceneText = sceneParts.join("\n\n").trim();
+      const detectedChapter = detectChapterTitle(sceneParts);
       const chosenModel = $("gemini-model-select")?.value || appSettings.gemini_model;
 
       const res = await apiFetch("/api/check/deep", {
         method: "POST",
         body: JSON.stringify({
           scene_text: sceneText,
-          chapter_title: "",
+          chapter_title: detectedChapter,
           model: chosenModel,
         }),
       });

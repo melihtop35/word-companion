@@ -9,9 +9,11 @@ from typing import Any
 import httpx
 
 from backend.prompts import (
+    CHAPTER_MEMORY_RESPONSE_SCHEMA,
     QUICK_CHECK_RESPONSE_SCHEMA,
     build_chapter_memory_messages,
     build_quick_check_messages,
+    format_voice_profiles,
 )
 
 
@@ -208,6 +210,64 @@ def validate_quick_check_alerts(
         filtered.append(alert)
 
     # Yüksek öncelikli uyarıları öncele ve en fazla max_alerts adet döndür
+    filtered.sort(key=lambda a: 0 if a.get("severity") == "high" else 1)
+    return filtered[:max_alerts]
+
+
+def validate_deep_check_alerts(
+    alerts: list[dict[str, Any]],
+    scene_text: str,
+    allow_low: bool = False,
+    max_alerts: int = 8,
+) -> list[dict[str, Any]]:
+    """Derin Kontrol uyarılarına şema, alıntı sadakati ve kozmetik/no-op filtreleri uygular."""
+    if not alerts or not (scene_text or "").strip():
+        return []
+
+    norm_scene = _tr_lower(_norm_cmp(scene_text))
+    filtered: list[dict[str, Any]] = []
+    seen_keys: set[tuple[str, str]] = set()
+
+    for alert in alerts:
+        if not isinstance(alert, dict):
+            continue
+        category = str(alert.get("category") or "").strip()
+        severity = str(alert.get("severity") or "medium").strip().casefold()
+        quote = str(alert.get("quote") or "").strip()
+        reason = str(alert.get("reason") or "").strip()
+        suggestion = str(alert.get("suggestion") or "").strip()
+
+        # 1) Kozmetik / düşük öncelikli uyarıları ele
+        if not allow_low and severity == "low":
+            continue
+
+        # 2) Derin kontrolde küçük yazım/imla sızıntısını ele
+        if category == "Yazım":
+            continue
+
+        # 3) Gerekçesi boş uyarıları ele
+        if not reason:
+            continue
+
+        # 4) Boş veya sahnede birebir geçmeyen alıntıları ele
+        norm_quote = _norm_cmp(quote)
+        if not norm_quote:
+            continue
+        norm_quote_low = _tr_lower(norm_quote)
+        if not _quote_matches_target(norm_quote_low, norm_scene):
+            continue
+
+        # 5) Önerisi alıntıyla birebir aynı (no-op) uyarıları ele
+        norm_sugg = _norm_cmp(suggestion)
+        if norm_sugg and _tr_lower(norm_sugg) == norm_quote_low:
+            continue
+
+        dedupe_key = (category, norm_quote_low)
+        if dedupe_key in seen_keys:
+            continue
+        seen_keys.add(dedupe_key)
+        filtered.append(alert)
+
     filtered.sort(key=lambda a: 0 if a.get("severity") == "high" else 1)
     return filtered[:max_alerts]
 
@@ -412,18 +472,43 @@ class LocalLLMClient:
         alerts = validate_quick_check_alerts(parsed, target_text)
         return {"ok": True, "alerts": alerts, "error": None}
 
-    async def update_chapter_memory(self, chapter_title: str, chapter_text: str) -> dict[str, str] | None:
+    async def update_chapter_memory(
+        self,
+        chapter_title: str,
+        chapter_text: str,
+        prior_voice_notes: str = "",
+    ) -> dict[str, str] | None:
         if not chapter_text or not chapter_text.strip():
             return {"summary": "", "voice_notes": ""}
-        messages = build_chapter_memory_messages(chapter_title, chapter_text)
-        raw, err = await self._chat(messages, temperature=0.2, max_tokens=768, timeout=60.0)
+        messages = build_chapter_memory_messages(
+            chapter_title, chapter_text, prior_voice_notes=prior_voice_notes
+        )
+        response_format = {
+            "type": "json_schema",
+            "json_schema": {
+                "name": "chapter_memory_result",
+                "strict": True,
+                "schema": CHAPTER_MEMORY_RESPONSE_SCHEMA,
+            },
+        }
+        raw, err = await self._chat(
+            messages,
+            temperature=0.1,
+            max_tokens=1024,
+            timeout=75.0,
+            response_format=response_format,
+        )
         if err or not raw:
             return None
         data = parse_json_object(raw)
         if not data:
             return None
         summary = str(data.get("summary") or "").strip()
-        voice_notes = str(data.get("voice_notes") or "").strip()
+        profiles = data.get("voice_profiles")
+        if isinstance(profiles, list):
+            voice_notes = format_voice_profiles(profiles).strip()
+        else:
+            voice_notes = str(data.get("voice_notes") or "").strip()
         if not summary and not voice_notes:
             return None
         return {"summary": summary, "voice_notes": voice_notes}

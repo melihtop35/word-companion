@@ -29,6 +29,7 @@ from backend.indexer import (
 )
 from backend.llm_gemini import GeminiClient
 from backend.llm_local import LocalLLMClient
+from backend.prompts import QUICK_CHECK_CACHE_VERSION, build_quick_cache_key
 from backend.watcher import DocxWatcher
 
 
@@ -54,12 +55,23 @@ WORD_ADDIN_DIR = BASE_DIR / "word_addin"
 CONFIG_PATH = BASE_DIR / "config.json"
 DB_PATH = BASE_DIR / "editor_companion.db"
 
-QUICK_CHECK_CACHE_VERSION = "v2"
 _DIVIDER_RE = re.compile(r"^[\s\*\-•·=—_~]+$")
 
 
-def _quick_cache_key(text: str) -> str:
-    return sha256_text(f"qc:{QUICK_CHECK_CACHE_VERSION}:{text}")
+def _quick_cache_key(
+    text: str,
+    context_before: list[str] | None = None,
+    context_after: list[str] | None = None,
+    chapter_title: str = "",
+    voice_notes: str = "",
+) -> str:
+    return build_quick_cache_key(
+        target_text=text,
+        context_before=context_before,
+        context_after=context_after,
+        chapter_title=chapter_title,
+        voice_notes=voice_notes,
+    )
 
 
 def _is_checkable_paragraph(text: str, is_manual: bool = False) -> bool:
@@ -207,13 +219,16 @@ async def _refresh_changed_chapter_memories(doc_id: int, changed_chapters: list[
     health = await local_llm.check_health()
     if not health.get("online"):
         return
-    for ch in changed_chapters:
+    for ch in sorted(changed_chapters, key=lambda c: int(c.get("chapter_index", 0))):
         ch_id = ch["chapter_id"]
         paras = db.get_chapter_paragraphs(ch_id)
         chapter_text = "\n".join(p["text"] for p in paras if p.get("text"))
         if not chapter_text.strip():
             continue
-        result = await local_llm.update_chapter_memory(ch["title"], chapter_text)
+        prior_voice = db.get_prior_voice_notes(doc_id, int(ch.get("chapter_index", 0)), limit=2)
+        result = await local_llm.update_chapter_memory(
+            ch["title"], chapter_text, prior_voice_notes=prior_voice
+        )
         if result is not None:
             db.update_chapter_memory(
                 ch_id,
@@ -250,7 +265,13 @@ async def _handle_docx_saved_async(path: str) -> None:
             collected_alerts: list[dict[str, Any]] = []
             errors: list[str] = []
             for p in checkable_paras:
-                cache_key = _quick_cache_key(p["text"])
+                cache_key = _quick_cache_key(
+                    p["text"],
+                    context_before=p["context_before"],
+                    context_after=p["context_after"],
+                    chapter_title=p["chapter_title"],
+                    voice_notes=p["voice_notes"],
+                )
                 cached = db.get_cached_check(cache_key)
                 if cached is not None:
                     raw_alerts = cached
@@ -648,23 +669,8 @@ async def api_check_quick(req: QuickCheckRequest):
         return {"ok": True, "cached": False, "paragraph_hash": "", "alerts": [], "error": None}
 
     p_hash = sha256_text(target)
-    cache_key = _quick_cache_key(target)
-    if not req.force:
-        cached = db.get_cached_check(cache_key)
-        if cached is not None:
-            filtered = db.filter_ignored(p_hash, cached)
-            for a in filtered:
-                a["paragraph_hash"] = p_hash
-                a["source"] = "quick"
-            return {
-                "ok": True,
-                "cached": True,
-                "paragraph_hash": p_hash,
-                "alerts": filtered,
-                "error": None,
-            }
 
-    # Aktif dosyanın yalnızca eşleşen bölümüne ait ses kartını ekle (asla alakasız son bölümleri enjekte etme)
+    # Aktif dosyanın yalnızca eşleşen bölümüne ait ses kartını önce bul (cache anahtarına dahil edilir)
     chapter_title = (req.chapter_title or "").strip()
     voice_notes = ""
     active = config_store.get_active_file()
@@ -687,6 +693,28 @@ async def api_check_quick(req: QuickCheckRequest):
                 if located:
                     chapter_title = located.get("title") or ""
                     voice_notes = located.get("voice_notes") or ""
+
+    cache_key = _quick_cache_key(
+        target,
+        context_before=req.context_before,
+        context_after=req.context_after,
+        chapter_title=chapter_title,
+        voice_notes=voice_notes,
+    )
+    if not req.force:
+        cached = db.get_cached_check(cache_key)
+        if cached is not None:
+            filtered = db.filter_ignored(p_hash, cached)
+            for a in filtered:
+                a["paragraph_hash"] = p_hash
+                a["source"] = "quick"
+            return {
+                "ok": True,
+                "cached": True,
+                "paragraph_hash": p_hash,
+                "alerts": filtered,
+                "error": None,
+            }
 
     result = await local_llm.run_quick_check(
         target_text=target,
@@ -752,21 +780,41 @@ async def api_check_deep(req: DeepCheckRequest):
         max_per_doc=6,
     )
 
-    # 2) SQLite'taki güncel tüm bölüm özetleri
-    chapter_summaries = db.get_all_chapter_summaries(config_store.get_active_file())
+    # 2) Aktif belgeyi ve aktif bölümü belirle (kronoloji güvenliği için)
+    active_file = config_store.get_active_file()
+    effective_chapter_title = (req.chapter_title or "").strip()
+    active_chapter_index: int | None = None
+    if active_file:
+        active_doc = db.get_document_by_path(active_file)
+        if active_doc:
+            located = db.find_chapter_for_scene(
+                active_doc["id"], scene_text, effective_chapter_title
+            )
+            if located:
+                effective_chapter_title = located.get("title") or effective_chapter_title
+                active_chapter_index = located.get("chapter_index")
 
-    # 3) FTS5 ile sahnedeki karakter/mekân/terimlerle eşleşen en alakalı 5–10 eski paragraf
-    related_paragraphs = db.search_relevant_paragraphs(scene_text, limit=8)
+    # 3) SQLite'taki güncel bölüm özetleri (aktif belge varsa yalnızca ona izole et)
+    chapter_summaries = db.get_all_chapter_summaries(active_file, only_active_doc=bool(active_file))
+
+    # 4) FTS5 ile sahnedeki karakter/mekân/terimlerle eşleşen en alakalı eski paragraflar (aktif belge + kronoloji sınırı)
+    related_paragraphs = db.search_relevant_paragraphs(
+        scene_text,
+        limit=8,
+        doc_path=active_file,
+        max_chapter_index=active_chapter_index,
+    )
 
     result = await gemini_llm.run_deep_check(
         scene_text=scene_text,
-        chapter_title=req.chapter_title,
+        chapter_title=effective_chapter_title,
         references=ref_payload,
         chapter_summaries=chapter_summaries,
         related_paragraphs=related_paragraphs,
         model_name=model_name,
         db=db,
         max_chars=max_chars,
+        active_chapter_index=active_chapter_index,
     )
 
     scene_hash = sha256_text(scene_text)

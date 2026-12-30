@@ -794,7 +794,7 @@ def index_working_docx(db: Database, path: str) -> dict[str, Any]:
         if i < 0 or i >= len(paragraphs_data):
             continue
         p = paragraphs_data[i]
-        before = [paragraphs_data[j]["text"] for j in range(max(0, i - 3), i)]
+        before = [paragraphs_data[j]["text"] for j in range(max(0, i - 5), i)]
         after = [paragraphs_data[j]["text"] for j in range(i + 1, min(len(paragraphs_data), i + 4))]
         ch_info = chapter_map.get(p["chapter_index"], {})
         changed_paragraphs.append(

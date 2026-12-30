@@ -6,7 +6,7 @@ import re
 from typing import Any
 
 from backend.db import Database
-from backend.llm_local import parse_alerts_json
+from backend.llm_local import parse_alerts_json, validate_deep_check_alerts
 from backend.prompts import build_deep_check_prompt
 
 
@@ -260,6 +260,7 @@ class GeminiClient:
         model_name: str,
         db: Database,
         max_chars: int,
+        active_chapter_index: int | None = None,
     ) -> dict[str, Any]:
         if not self.is_configured:
             return {
@@ -280,6 +281,7 @@ class GeminiClient:
             chapter_summaries=chapter_summaries,
             related_paragraphs=related_paragraphs,
             max_chars=max_chars,
+            active_chapter_index=active_chapter_index,
         )
         prompt_chars = len(system_prompt) + len(user_prompt)
         distinct_refs = {r.get("doc_path") or r.get("doc_title") or r.get("title") for r in references}
@@ -305,7 +307,8 @@ class GeminiClient:
             in_tok = int(getattr(usage_meta, "prompt_token_count", 0) or 0)
             out_tok = int(getattr(usage_meta, "candidates_token_count", 0) or 0)
             today_usage = db.record_token_usage(in_tok, out_tok)
-            alerts = parse_alerts_json(raw_text)
+            raw_alerts = parse_alerts_json(raw_text)
+            alerts = validate_deep_check_alerts(raw_alerts, scene_text)
             return {
                 "ok": True,
                 "alerts": alerts,
@@ -320,6 +323,7 @@ class GeminiClient:
                     "prompt_chars": prompt_chars,
                     "max_chars": max_chars,
                     "estimated_tokens": round(prompt_chars / 3.6),
+                    "filtered_out_count": max(0, len(raw_alerts) - len(alerts)),
                 },
                 "error": None,
             }
@@ -343,6 +347,7 @@ class GeminiClient:
         model_name: str,
         db: Database,
         max_chars: int = 55000,
+        active_chapter_index: int | None = None,
     ) -> dict[str, Any]:
         return await asyncio.to_thread(
             self._run_deep_check_sync,
@@ -354,4 +359,5 @@ class GeminiClient:
             model_name,
             db,
             max_chars,
+            active_chapter_index,
         )
